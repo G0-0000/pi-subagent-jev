@@ -5,8 +5,10 @@ import {
   applyDepthAdjustment,
   buildDepthQuestion,
   depthVerdict,
+  isDepthAdjustmentEnabled,
   levelToRung,
   parseThinkingDepthConfig,
+  resolveDepthThreshold,
   splitKnownThinkingSuffix,
   joinThinkingSuffix,
 } from "./depth.ts";
@@ -75,6 +77,92 @@ test("深度配置默认关闭，非法 anchor 忽略且非法 threshold 回退 
   assert.equal(parseThinkingDepthConfig({ threshold: -1 }).threshold, 0.7);
   assert.equal(parseThinkingDepthConfig({ threshold: 1.1 }).threshold, 0.7);
   assert.equal(parseThinkingDepthConfig({ threshold: "0.5" }).threshold, 0.7);
+});
+
+test("按 agent 覆盖阈值：合法值保留（含 0/1 边界），非法项静默丢弃并回退全局", () => {
+  const cfg = parseThinkingDepthConfig({
+    enabled: true,
+    defaultAnchor: "high",
+    threshold: 0.7,
+    agents: {
+      coder: { threshold: 0.9 },
+      lowEdge: { threshold: 0 },
+      highEdge: { threshold: 1 },
+      badShape: "not-an-object",
+      badArray: [],
+      badNull: null,
+      badNaN: { threshold: NaN },
+      badNeg: { threshold: -0.1 },
+      badOver: { threshold: 1.01 },
+      badStr: { threshold: "0.8" },
+      missingThreshold: {},
+      "": { threshold: 0.5 },
+    },
+  });
+  assert.deepEqual(cfg, {
+    enabled: true,
+    defaultAnchor: "high",
+    threshold: 0.7,
+    agents: {
+      coder: { threshold: 0.9 },
+      lowEdge: { threshold: 0 },
+      highEdge: { threshold: 1 },
+    },
+  });
+  assert.equal(resolveDepthThreshold(cfg, "coder"), 0.9);
+  assert.equal(resolveDepthThreshold(cfg, "lowEdge"), 0);
+  assert.equal(resolveDepthThreshold(cfg, "highEdge"), 1);
+  assert.equal(resolveDepthThreshold(cfg, "reviewer"), 0.7);
+  assert.equal(resolveDepthThreshold(cfg, "badNaN"), 0.7);
+
+  // 无有效覆盖时不保留 agents 键；resolveDepthThreshold 回退全局
+  const noneValid = parseThinkingDepthConfig({
+    enabled: true,
+    threshold: 0.65,
+    agents: { bad: { threshold: 2 }, nope: null },
+  });
+  assert.deepEqual(noneValid, { enabled: true, threshold: 0.65 });
+  assert.equal("agents" in noneValid, false);
+  assert.equal(resolveDepthThreshold(noneValid, "coder"), 0.65);
+
+  const nonObjectAgents = parseThinkingDepthConfig({ enabled: true, agents: ["coder"] });
+  assert.equal("agents" in nonObjectAgents, false);
+});
+
+test("按 agent 禁用开关：enabled:false 仅跳过该 agent，非法 enabled 忽略不损合法 threshold", () => {
+  const cfg = parseThinkingDepthConfig({
+    enabled: true,
+    defaultAnchor: "high",
+    threshold: 0.7,
+    agents: {
+      oracle: { enabled: false },
+      explicitOn: { enabled: true, threshold: 0.85 },
+      badEnabledWithThresh: { enabled: "no", threshold: 0.8 },
+      badEnabledOnly: { enabled: 0 },
+    },
+  });
+  assert.deepEqual(cfg, {
+    enabled: true,
+    defaultAnchor: "high",
+    threshold: 0.7,
+    agents: {
+      oracle: { enabled: false },
+      explicitOn: { enabled: true, threshold: 0.85 },
+      badEnabledWithThresh: { threshold: 0.8 },
+    },
+  });
+  assert.equal(isDepthAdjustmentEnabled(cfg, "oracle"), false);
+  assert.equal(isDepthAdjustmentEnabled(cfg, "explicitOn"), true);
+  assert.equal(isDepthAdjustmentEnabled(cfg, "badEnabledWithThresh"), true);
+  assert.equal(resolveDepthThreshold(cfg, "badEnabledWithThresh"), 0.8);
+  assert.equal(isDepthAdjustmentEnabled(cfg, "delegate"), true);
+
+  // 全局关闭时即使某 agent 显式 enabled:true 仍不启用
+  const globallyOff = parseThinkingDepthConfig({
+    enabled: false,
+    agents: { oracle: { enabled: true } },
+  });
+  assert.equal(isDepthAdjustmentEnabled(globallyOff, "oracle"), false);
 });
 
 test("深度配置载入且 D001 单独或与合规问句同批请求", async () => {

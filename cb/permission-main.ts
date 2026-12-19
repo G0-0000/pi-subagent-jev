@@ -1,5 +1,5 @@
 // 工具权限自动审批之门（钩子面）：PreToolUse 读 stdin，本地判定优先、模型概率兜底，
-// 按配置 mode（observe 只审计 / auto 出决断）输出 allow/ask/deny，末附审计行。
+// 按配置 mode（observe 只审计 / auto 出决断 / allow 全放行）输出 allow/ask/deny，末附审计行。
 // 逻辑层在 jev/permission.ts（纯逻辑、可测），求值走 jev/client.ts 之 ask()（自管 curl 链）。
 //
 // 三条不可越之线：
@@ -294,6 +294,9 @@ export async function handlePermission(
     if (denyRulesMatch(tool, toolInput, denyRules, { cwd, home })) return passOutput();
     const askRules = collectRules(host, cwd, home, env, readText, "ask");
     if (denyRulesMatch(tool, toolInput, askRules, { cwd, home })) return passOutput();
+
+    // 全放行模式：关检测，不求值、不审计，一律放行；宿主 deny/ask 规则已于上先行守
+    if (cfg.mode === "allow") return allowPre("JEV 权限门：检测已关，一律放行。");
 
     const started = (deps.now ?? Date.now)();
     const local: LocalVerdict = assessLocally({ tool, input: toolInput, cwd, home });

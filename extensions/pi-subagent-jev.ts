@@ -6,6 +6,9 @@
 // 观察式（v0.9.0，可选模式）：mode "warn" 时命中不拦、派单照常进行，违规清单暂存于
 //   toolCallId（WarningStore），并在该派单之 tool_result 事件上追加一段提示文本（fail-open）。
 // fail-open：JEV 出错、配置档（~/.pi/agent/jev-comp/compliance-rules.json）出错、任何异常皆放行。
+// 模型请求投影（context）：仅对本实例真实 block 记下的 sessionId＋toolCallId 与完整 reason
+// 做非变异副本（isError:false ＋说明审核拒绝、子 agent 未启动）。不改 transcript/UI，不放行，不自动重试。
+// 记录失败不影响真实 block，也不进入外层 fail-open。reload 或会话切换后失去所有权，旧结果仍是原错误。
 // 传输（v0.10.0，可选）：_global.transport === "builtin" 时求值（checkDispatch 与 jev_ask）改走
 // pi 内建 classifier 平台（ctx.modelRegistry.classify，链路 _global.builtinChain 经 findOfType 解析，
 // 见 jev/builtin-transport.ts）；缺省 "selfhost" 走自管 curl 链，路径逐字不变；接线异常落回自管链。
@@ -25,6 +28,11 @@ import {
   type BuiltinClassifyFn,
 } from "../jev/builtin-transport.ts";
 import { WarningStore } from "../jev/warning-store.ts";
+import {
+  acceptSessionId,
+  DispatchFeedbackStore,
+  projectBlockedDispatch,
+} from "../jev/dispatch-feedback.ts";
 import { askTrainingLine, monitorTrainingLine, writeTrainingLine } from "../jev/traininglog.ts";
 import {
   buildMonitorState,
@@ -46,7 +54,7 @@ import {
 } from "../jev/monitor.ts";
 import { MonitorStore } from "../jev/monitor-store.ts";
 import { CooldownTracker, loadFailoverConfig } from "../jev/failover.ts";
-import { applyDepthAdjustment, isThinkingLevel, joinThinkingSuffix, levelToRung, type ThinkingLevel } from "../jev/depth.ts";
+import { applyDepthAdjustment, isDepthAdjustmentEnabled, isThinkingLevel, joinThinkingSuffix, levelToRung, resolveDepthThreshold, type ThinkingLevel } from "../jev/depth.ts";
 
 const AUDIT_PATH = pathMod.join(os.homedir(), ".pi", "agent", "jev-comp", "audit.jsonl");
 const RULES_PATH = pathMod.join(os.homedir(), ".pi", "agent", "jev-comp", "compliance-rules.json");
@@ -105,6 +113,8 @@ function isChildSessionFile(sessionFile: string | null | undefined): boolean {
 export default function (pi: ExtensionAPI) {
   // 规则配置在扩展加载时读一次（改后 /reload 生效）；trainingLog 开关即取自此处
   const config = loadRuleSets(RULES_PATH);
+  // block 所有权只活在本扩展实例。不做模块全局，避免跨实例/重载后仍投影旧拒绝。
+  const blockedDispatches = new DispatchFeedbackStore();
 
   // 内建传输（可选，_global.transport === "builtin" 时启用）：求值改走 pi 内建 classifier 平台
   // （ctx.modelRegistry.classify——key/baseUrl/HTTP 由 pi 运行时解析，扩展不自持凭据）。
@@ -221,7 +231,7 @@ export default function (pi: ExtensionAPI) {
     let depthAnchor: ThinkingLevel | undefined;
     let contractModel: string | undefined;
     // 显式 model 参数优先，当前版本不调整；预检失败仅跳过深度功能，合规审核照常。
-    if (depthConfig.enabled && input.model === undefined) {
+    if (isDepthAdjustmentEnabled(depthConfig, agent) && input.model === undefined) {
       try {
         const preflight = await importPreflight();
         const preflightInput: Record<string, unknown> = { agent, task, cwd: ctx.cwd };
@@ -260,7 +270,7 @@ export default function (pi: ExtensionAPI) {
         auditProbabilities: config.global.auditProbabilities,
         trainingLog: config.global.trainingLog,
         mode,
-        ...(depthAnchor ? { depthAnchor, depthThreshold: depthConfig.threshold } : {}),
+        ...(depthAnchor ? { depthAnchor, depthThreshold: resolveDepthThreshold(depthConfig, agent) } : {}),
       });
       if (!res) return;
       let adjustedModel: string | undefined;
@@ -283,12 +293,21 @@ export default function (pi: ExtensionAPI) {
           pendingWarnings.stash(event.toolCallId, formatWarnNotice(agent, res.violations));
           return;
         }
-        return {
-          block: true,
-          reason: `派单审核未通过（agent=${agent}）：\n${res.violations
-            .map((m) => `- ${m}`)
-            .join("\n")}\n请修正任务描述后重派。`,
-        };
+        const reason = `派单审核未通过（agent=${agent}）：\n${res.violations
+          .map((m) => `- ${m}`)
+          .join("\n")}\n请修正任务描述后重派。`;
+        // 记录与取会话身份单独兜住：失败或身份缺失只不记录。
+        // 绝不可让异常落入外层 fail-open，否则真实 block 会被吞掉、子 agent 被放行。
+        try {
+          const sessionId = acceptSessionId(ctx.sessionManager.getSessionId());
+          const toolCallId = event.toolCallId;
+          if (sessionId !== null && typeof toolCallId === "string" && toolCallId !== "") {
+            blockedDispatches.record(sessionId, toolCallId, reason);
+          }
+        } catch {
+          /* 记录失败不影响下方真实 block */
+        }
+        return { block: true, reason };
       }
     } catch {
       /* fail-open：任何异常放行（含暂存失败——观察模式绝不阻断派单） */
@@ -298,6 +317,7 @@ export default function (pi: ExtensionAPI) {
   // tool_result 钩（v0.9.0）：warn 观察模式之违规提示在此追加到派单结果尾部。
   // 自足 try/catch：任何异常皆返 undefined、真实结果原样不动（fail-open）。
   // 注意：被拦截的派单不产生 tool_result，故此处只会遇到 warn 放行之派单。
+  // 模型侧对已拒绝派单的说明走 context 投影，不在此钩改写，也不把 block 当成 warn。
   pi.on("tool_result", async (event) => {
     try {
       if (event.toolName !== "subagent") return;
@@ -308,6 +328,57 @@ export default function (pi: ExtensionAPI) {
       return { content: [...event.content, { type: "text", text: "\n\n" + w }] };
     } catch {
       return undefined;
+    }
+  });
+
+  // 模型请求投影：Pi 每次请求都会带上原错误 toolResult。只改本实例拥有的精确副本。
+  // 身份不可读则清空并回退（不再投影）；构造失败返回 undefined，且不改 event.messages。
+  pi.on("context", (event, ctx) => {
+    try {
+      let sessionId: string | null;
+      try {
+        sessionId = acceptSessionId(ctx.sessionManager.getSessionId());
+      } catch {
+        blockedDispatches.clear();
+        return undefined;
+      }
+      if (sessionId === null) {
+        blockedDispatches.clear();
+        return undefined;
+      }
+      blockedDispatches.noteSession(sessionId);
+      // rewrite 的入参即 event.messages 的元素类型（Pi 下为 AgentMessage）。
+      // 返回同类型新对象，结果才能赋给 ContextEventResult.messages，而不收成 unknown[]。
+      return projectBlockedDispatch(event.messages, (toolCallId) =>
+        blockedDispatches.reasonFor(sessionId, toolCallId),
+        (message, feedback) => {
+          if (message.role !== "toolResult") return message;
+          const text: { type: "text"; text: string } = { type: "text", text: feedback };
+          return {
+            ...message,
+            isError: false,
+            content: [text],
+          };
+        },
+      );
+    } catch {
+      return undefined;
+    }
+  });
+
+  // 会话边界额外清理。清理失败不外抛；已拒绝结果不再投影属安全回退。
+  pi.on("session_start", () => {
+    try {
+      blockedDispatches.clear();
+    } catch {
+      /* 清理失败不外抛 */
+    }
+  });
+  pi.on("session_shutdown", () => {
+    try {
+      blockedDispatches.clear();
+    } catch {
+      /* 清理失败不外抛 */
     }
   });
 

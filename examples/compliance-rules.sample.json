@@ -3,7 +3,15 @@
     "auditProbabilities": false,
     "trainingLog": false,
     "transport": "selfhost",
-    "thinkingDepth": { "enabled": false, "defaultAnchor": "high", "threshold": 0.7 }
+    "thinkingDepth": {
+      "enabled": false,
+      "defaultAnchor": "high",
+      "threshold": 0.7,
+      "agents": {
+        "coder": { "threshold": 0.9 },
+        "oracle": { "enabled": false }
+      }
+    }
   },
   "_questions": {
     "G001": {

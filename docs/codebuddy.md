@@ -80,20 +80,19 @@ codebuddy --plugin-dir /path/to/pi-subagent-jev
    `permissions.deny`），凡用户显式拒绝者，本门绝不以 allow 覆盖。Bash 规则比之于归一后之整条
    命令与各切段（去空白、去 `VAR=value` 前缀，按 `&& || ; |` 切段）；规则形不可解析者亦视为
    命中——本门唯沉默，宿主照旧弹窗，宁过勿漏。
-2. **本地确定性判定**（`jev/permission.ts`）：Bash 命令按 `&& || ; |` 与换行切段（引号内不切），
-   逐段引号感知分词，取命令 basename 落名单；只读名单（ls/cat/rg/grep/fd/jq/awk/sort/
-   git status|diff|log|show|rev-parse|branch（唯列示）/remote（唯列示）/npm|pnpm|yarn test|ci|
-   run build|run lint/node --test/python -m pytest/cargo test|check|clippy|build/go test|build|vet/
-   make/tsc 等）且诸路径参数皆在 cwd 或家目录内 → allow。**sed 不入名单**——GNU sed 之 `e` 命令、
-   `s///e` 旗标执行命令，`w`/`r` 命令读写任意档；awk 之 `system(`／管道／`>` 重定向／`-f` 载入
-   程序、rg 之 `--pre`、sort 之 `--compress-program`、fd 之 `-x/-X` 同属嵌套执行或写档，另判不认
-   只读；`bash|sh|zsh -c` 之脚本递归再判（深限 2 层，越限或不可解析者 pass，绝不 allow）。
-   危险命令（sudo/su/shutdown/reboot/mkfs*/dd of=/dev/、systemctl/crontab/管道注入 curl|sh、
-   rm -r 指根或家目录或当前目录或越界或通配、chmod|chown -R 指根或家目录、越界路径、`~user`/`~+`/
-   `~-` 之不可静态展开者、`$` 变量与反引号）→ ask。写类工具按 `file_path` 判：cwd 或家目录内
-   → allow，越界 → ask；`~/.ssh`、`~/.gnupg`、`~/.aws`、`~/.config/jev-comp`、
-   `~/.codebuddy/settings*.json`、`.env*`、`*.pem`、`*.key`、`id_rsa*` 纵在家目录内亦 ask。
-   **绝不以命令原文之子串匹配**判险——`rg -e "rm -rf" src/` 之误报由此杜绝（此为宿主旧判定之弊）。
+2. **本地确定性判定（黑名单）**（`jev/permission.ts`）：Bash 命令按 `&& || ; |` 与换行切段（引号内不切），
+   逐段引号感知分词。**唯删除族与破坏族判 ask**：`rm` 之递归/强删，目标为根、家目录、当前目录、
+   越界或含通配；`find -delete`，或 `-exec/-execdir/-ok/-okdir` 后接 `rm`／壳；`xargs` 见 `rm`／
+   `unlink`／壳；`git clean -f`（无 `-n`）；`shred`；关机/重启/`sudo`/`su`/`mount`/`umount`/
+   `crontab`/`useradd`/`userdel`/`iptables`；`chmod|chown -R` 指根或家目录；`dd of=/dev/`；
+   `kill -9 -1`；`systemctl` 之危险子命令（poweroff/reboot/halt/suspend/hibernate/kexec/rescue/
+   emergency/default/isolate）；`eval`/`source`/点内建（任意代码执行之途）。命令替换（反引号、`$(`）之内文递归再判（内藏删除/破坏者 ask；未闭合或嵌套过深
+   ask），切段时其内之 `| ; &&` 不作分隔；`bash|sh|zsh -c` 之脚本递归再判（深限 2 层，越限 ask）；
+   `curl|wget` 接壳（投放执行）ask。**余者一律 allow**——越界读写、重定向写档、git 写、解释器、
+   包管理器皆放行；写类工具（Write/Edit/MultiEdit）凡有 `file_path` 者亦一律 allow，惟无路径之
+   畸形输入仍 pass。越界写不归本门管，归宿主 `permissions.deny`。
+   **绝不以命令原文之子串匹配**判险——`rg -e 'rm -rf' src/` 之误报由此杜绝（此为宿主旧判定之弊）。
+   解释器内藏执行（awk `system(`、sed `e`、`perl`/`python -c` 等）本地不辨，属黑名单立场之固有代价。
 3. **模型兜底**：本地无定论者，以 jev-guard（MIT，leepokai）之 risk 与 approval 两问求值，问句逐字
    沿用（见 `jev/guard-questions.ts`）。risk 均值达 denyScore → `destructiveAction`；达 askScore
    或 approval 达 askP → ask；余者 allow。risk 与 approval **须俱为有限数**方出决断，任一缺失或
@@ -102,7 +101,9 @@ codebuddy --plugin-dir /path/to/pi-subagent-jev
 **何时才问模型（`jevWhen`，v0.14.1）**：本地无定论者亦未必求值，须视宿主是否会弹窗——
 此门之本旨是替宿主弹窗作速裁，宿主本不弹者，问之无用。
 
-- `host-prompt`（缺省）：唯 `Bash` 且命令命中宿主 stage 3 危险正则者方问；写类工具（Write/Edit/
+- > 注：本地判定改黑名单后，Bash 与有 `file_path` 之写工具不再产 pass，故 `host-prompt` 之
+> 宿主弹窗门实际仅余「写类工具无 `file_path`」一途（畸形输入），近乎休眠；下列规则仍为语义存档。
+`host-prompt`（缺省）：唯 `Bash` 且命令命中宿主 stage 3 危险正则者方问；写类工具（Write/Edit/
   MultiEdit）本地无定论时径直沉默。`jev/permission.ts` 之 `hostWouldPrompt` 照录 CodeBuddy Code
   2.174.0 `CommandUtils.checkCommandSafety` 之三组正则，并照其法小写、剥 fd 重定向、按未加引号之
   `; & |` 切段（连续者并作一，**不按换行切**），逐段 SAFE 短路 → CRITICAL → HIGH，多段者另作跨分隔符

@@ -35,8 +35,10 @@ echo "==> 插件 id：$PLUGIN_ID"
 echo "==> 启用插件（作用域 $SCOPE）"
 codebuddy plugin enable "$PLUGIN_ID" --scope "$SCOPE"
 
-SKILL_PATH="$(find "$HOME/.codebuddy/plugins/cache" -path '*/subagent-jev/*/skills/codebuddy/subagent-jev/SKILL.md' -print -quit)"
-if [ -z "$SKILL_PATH" ]; then
+CACHE_ROOT="$HOME/.codebuddy/plugins/cache"
+SNAP_DIR="$(ls -1dt "$CACHE_ROOT"/*/subagent-jev/*/ 2>/dev/null | head -n 1)"
+SKILL_PATH="${SNAP_DIR}skills/codebuddy/subagent-jev/SKILL.md"
+if [ ! -f "$SKILL_PATH" ]; then
   echo "错误：安装快照中未找到 subagent-jev skill（skills/codebuddy/subagent-jev/SKILL.md）。" >&2
   exit 1
 fi

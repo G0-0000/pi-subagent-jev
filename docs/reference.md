@@ -21,7 +21,7 @@ All hosts share the same JEV endpoint, rules file (`~/.pi/agent/jev-comp/complia
 ## Features
 
 - **Dispatch compliance gate** — before a subagent starts, the task text is sent to JEV System One. Any configured rule that fires can block the dispatch and return every violation to the main agent; the subagent is never spawned.
-- **Tool permission gate (opt-in, CodeBuddy Code & Claude Code)** — local deterministic checks plus JEV risk/approval questions can auto-approve, ask, or deny Bash / Write / Edit / MultiEdit. Off by default.
+- **Tool permission gate (opt-in, CodeBuddy Code & Claude Code)** — a local denylist (only deletion- and destructive-family Bash commands ask; out-of-tree reads/writes, redirect writes and Write/Edit/MultiEdit are allowed locally) plus JEV risk/approval questions as fallback can auto-approve, ask, or deny Bash / Write / Edit / MultiEdit. Off by default.
 - **Advisory warn mode** — violations can be delivered as a trailing notice instead of blocking, so the main agent keeps control.
 - **Bundled `subagent-jev` skill** — guides endpoint/model setup and per-subagent compliance rules on every host.
 - **`jev_ask` tool (pi only)** — evaluates typed questions (`noul` / `choice` / `score`) against a state text.
@@ -129,10 +129,18 @@ A second reserved switch, `_global.trainingLog` (default `false`), records train
 Set `_global.thinkingDepth` in `compliance-rules.json` to enable automatic one-rung adjustment when dispatching without an explicit `model`:
 
 ```json
-"thinkingDepth": { "enabled": true, "defaultAnchor": "high", "threshold": 0.7 }
+"thinkingDepth": {
+  "enabled": true,
+  "defaultAnchor": "high",
+  "threshold": 0.7,
+  "agents": {
+    "coder": { "threshold": 0.9 },
+    "oracle": { "enabled": false }
+  }
+}
 ```
 
-The extension resolves the subagent's configured thinking level through `pi-subagents/preflight`; `defaultAnchor` is used only if the contract has no level. `off` and unknown levels skip this feature. Built-in choice question D001 is added to the same JEV batch as any compliance questions (no extra request). The ladder is **minimal/low → medium → high/xhigh → max**. A confident `lower`/`higher` answer at or above `threshold` moves one rung; `same` leaves it unchanged. At either edge, adjustment is clamped (no change). A changed level is encoded as the model suffix (for example, `provider/model:max`). Explicit dispatch `model` arguments are untouched. When D001 was evaluated, the audit line includes `depth` with anchor, adjustment, answer, probability, and whether a rewrite was applied. Any preflight, JEV, or adjustment error fails open; the feature is off by default.
+Optional `agents.<name>.threshold` overrides the global `threshold` for that subagent (finite number in `[0, 1]`; invalid entries are ignored and fall back to the global threshold). Optional `agents.<name>.enabled: false` disables only automatic thinking-depth adjustment for that subagent (leaving compliance checks unchanged). The extension resolves the subagent's configured thinking level through `pi-subagents/preflight`; `defaultAnchor` is used only if the contract has no level. `off` and unknown levels skip this feature. Built-in choice question D001 is added to the same JEV batch as any compliance questions (no extra request). The ladder is **minimal/low → medium → high/xhigh → max**. A confident `lower`/`higher` answer at or above `threshold` moves one rung; `same` leaves it unchanged. At either edge, adjustment is clamped (no change). A changed level is encoded as the model suffix (for example, `provider/model:max`). Explicit dispatch `model` arguments are untouched. When D001 was evaluated, the audit line includes `depth` with anchor, adjustment, answer, probability, and whether a rewrite was applied. Any preflight, JEV, or adjustment error fails open; the feature is off by default.
 
 ### Tools
 
@@ -150,11 +158,12 @@ The package also ships a second extension, `orchestrator-main`, which governs th
 {
   "personaFile": "~/.config/pi-orchestrator/persona.md",
   "blockedTools": ["bash", "find", "grep", "rg", "ls", "bash_output", "kill", "web_search", "web_fetch", "research_checkpoint", "gbrain_search", "gbrain_capture"],
+  "hiddenSkills": ["deep-research", "localai-benchmark"],
   "ceiling": { "denyExtensions": false }
 }
 ```
 
-When enabled it does three things: injects the persona file's body (frontmatter stripped, wrapped in `<orchestrator_role>`) into the system prompt; trims and blocks the listed direct-execution tools for the main agent (the `subagent` tool is deliberately never blocked); and registers a capability-ceiling exemption so subagents run with full power. A missing `personaFile` skips only the injection step; a missing or malformed config file disables the whole extension silently (fail-open). Subagent child sessions — identified by `PI_SUBAGENT_CHILD=1` (async runner processes) or by the child session-file shape `run-<N>/session.jsonl` / `forks/<name>.jsonl` (foreground/fork children running in the main process) — never get any of these hooks.
+When enabled it does four things: injects the persona file's body (frontmatter stripped, wrapped in `<orchestrator_role>`) into the system prompt; trims and blocks the listed direct-execution tools for the main agent (the `subagent` tool is deliberately never blocked); drops the names listed in `hiddenSkills` from the main session's skill catalog (in-place splice of `systemPromptOptions.skills`; subagents are unaffected and pick their own skills via each agent definition's `skills` field); and registers a capability-ceiling exemption so subagents run with full power. A missing `personaFile` skips only the injection step; a missing or malformed config file disables the whole extension silently (fail-open). Subagent child sessions — identified by `PI_SUBAGENT_CHILD=1` (async runner processes) or by the child session-file shape `run-<N>/session.jsonl` / `forks/<name>.jsonl` (foreground/fork children running in the main process) — never get any of these hooks.
 
 > Note: the ceiling exemption resolves `pi-subagents` from the host pi installation (`~/.pi/agent/npm`) via a fallback chain — packages load with separate module roots, and the ceiling registry lives in the host's own pi-subagents instance, so bundling the dependency inside this package would register into the wrong instance.
 
@@ -303,7 +312,7 @@ JEV_AI_MODEL=optional-model-override
 
 #### 思考深度调整（opt-in）
 
-于 `compliance-rules.json` 之 `_global` 增设 `"thinkingDepth": { "enabled": true, "defaultAnchor": "high", "threshold": 0.7 }`，即可为**未显式指定 `model`** 的派单启用自动调档；缺省关闭。扩展经 `pi-subagents/preflight` 解析 agent 配置之 thinking level；仅在 contract 无级别时用 `defaultAnchor`。锚为 `off` 或未知则跳过。内建 choice 问句 D001 与合规问句合并为**同一批 JEV 请求**，无额外往返。
+于 `compliance-rules.json` 之 `_global` 增设 `"thinkingDepth": { "enabled": true, "defaultAnchor": "high", "threshold": 0.7, "agents": { "coder": { "threshold": 0.9 }, "oracle": { "enabled": false } } }`，即可为**未显式指定 `model`** 的派单启用自动调档；缺省关闭。可选 `agents.<name>.threshold` 按 agent 名覆盖全局 `threshold`（`[0, 1]` 有限数，非法条目静默忽略并回退全局）；可选 `agents.<name>.enabled: false` 仅对该 agent 关闭自动调档（合规审核照常）。扩展经 `pi-subagents/preflight` 解析 agent 配置之 thinking level；仅在 contract 无级别时用 `defaultAnchor`。锚为 `off` 或未知则跳过。内建 choice 问句 D001 与合规问句合并为**同一批 JEV 请求**，无额外往返。
 
 档梯为 **minimal/low → medium → high/xhigh → max**。D001 判为 `lower`/`higher` 且对应概率 `>= threshold` 时升/降一档；`same` 不变。两端钳制（无档可调即不变）；实际改动以模型后缀写入，如 `provider/model:max`。显式派单 `model` 不触碰。D001 已求值时，audit 行附 `depth`（锚、调整、答案、概率与是否已改写）。预检、JEV 或调整任一错误皆 fail-open，派单照常。
 
@@ -323,11 +332,12 @@ JEV_AI_MODEL=optional-model-override
 {
   "personaFile": "~/.config/pi-orchestrator/persona.md",
   "blockedTools": ["bash", "find", "grep", "rg", "ls", "bash_output", "kill", "web_search", "web_fetch", "research_checkpoint", "gbrain_search", "gbrain_capture"],
+  "hiddenSkills": ["deep-research", "localai-benchmark"],
   "ceiling": { "denyExtensions": false }
 }
 ```
 
-启用后行三事：注入 persona 档正文（剥 frontmatter，以 `<orchestrator_role>` 包裹）于系统提示；按清单裁剪并拦截主 agent 之直执行工具（独不拦 `subagent`）；注册子 agent 豁免（capability-ceiling），使子 agent 得全量能力。`personaFile` 所指档不存在时，唯注入一步静默跳过；配置档缺失或损坏则本扩展静默全不启用（fail-open）。子 agent——异步子进程以 `PI_SUBAGENT_CHILD=1` 判别，同进程之前台/fork 子会话以档径 `run-<N>/session.jsonl` 或 `forks/<名>.jsonl` 判别——一钩不注。
+启用后行四事：注入 persona 档正文（剥 frontmatter，以 `<orchestrator_role>` 包裹）于系统提示；按清单裁剪并拦截主 agent 之直执行工具（独不拦 `subagent`）；按 `hiddenSkills` 自主会话技能清单中剔名（原地 splice `systemPromptOptions.skills`；子 agent 不受限，各依其 agent 定义之 `skills` 字段取技能）；注册子 agent 豁免（capability-ceiling），使子 agent 得全量能力。`personaFile` 所指档不存在时，唯注入一步静默跳过；配置档缺失或损坏则本扩展静默全不启用（fail-open）。子 agent——异步子进程以 `PI_SUBAGENT_CHILD=1` 判别，同进程之前台/fork 子会话以档径 `run-<N>/session.jsonl` 或 `forks/<名>.jsonl` 判别——一钩不注。
 
 > 注：ceiling 豁免经 fallback 链自宿主 pi 安装处（`~/.pi/agent/npm`）解析 `pi-subagents`——包之模块根各自隔离，而注册表存于宿主实例；若将依赖打入本包，徒注册于自家实例，宿主读不到。
 

@@ -108,22 +108,54 @@ export function depthVerdict(
   };
 }
 
+export type ThinkingDepthAgentConfig = {
+  enabled?: boolean;
+  threshold?: number;
+};
+
 export type ThinkingDepthConfig = {
   enabled: boolean;
   defaultAnchor?: ThinkingLevel;
   threshold: number;
+  agents?: Record<string, ThinkingDepthAgentConfig>;
 };
+
+function isValidThreshold(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+export function isDepthAdjustmentEnabled(config: ThinkingDepthConfig, agent: string): boolean {
+  return config.enabled && config.agents?.[agent]?.enabled !== false;
+}
+
+export function resolveDepthThreshold(config: ThinkingDepthConfig, agent: string): number {
+  const override = config.agents?.[agent]?.threshold;
+  return isValidThreshold(override) ? override : config.threshold;
+}
 
 export function parseThinkingDepthConfig(value: unknown): ThinkingDepthConfig {
   const obj = value && typeof value === "object" && !Array.isArray(value)
     ? value as Record<string, unknown>
     : {};
+  let agents: Record<string, ThinkingDepthAgentConfig> | undefined;
+  if (obj.agents && typeof obj.agents === "object" && !Array.isArray(obj.agents)) {
+    const parsed: Record<string, ThinkingDepthAgentConfig> = {};
+    for (const [name, entry] of Object.entries(obj.agents as Record<string, unknown>)) {
+      if (!name || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const e = entry as Record<string, unknown>;
+      const out: ThinkingDepthAgentConfig = {};
+      if (typeof e.enabled === "boolean") out.enabled = e.enabled;
+      if (isValidThreshold(e.threshold)) out.threshold = e.threshold;
+      if (out.enabled !== undefined || out.threshold !== undefined) {
+        parsed[name] = out;
+      }
+    }
+    if (Object.keys(parsed).length > 0) agents = parsed;
+  }
   return {
     enabled: obj.enabled === true,
     ...(isThinkingLevel(obj.defaultAnchor) ? { defaultAnchor: obj.defaultAnchor } : {}),
-    threshold:
-      typeof obj.threshold === "number" && Number.isFinite(obj.threshold) && obj.threshold >= 0 && obj.threshold <= 1
-        ? obj.threshold
-        : 0.7,
+    threshold: isValidThreshold(obj.threshold) ? obj.threshold : 0.7,
+    ...(agents ? { agents } : {}),
   };
 }

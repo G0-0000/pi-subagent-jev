@@ -1,6 +1,6 @@
 {
   "name": "pi-subagent-jev",
-  "version": "0.14.1",
+  "version": "0.14.2",
   "type": "module",
   "description": "JEV System One compliance gate for pi, CodeBuddy Code and Claude Code subagent dispatches",
   "keywords": [
@@ -28,7 +28,7 @@
   "pi": {
     "extensions": [
       "./extensions/pi-subagent-jev.ts",
-      "./extensions/orchestrator-main.ts"
+      "./extensions/orchestrator-tools.ts"
     ],
     "skills": [
       "./skills/pi"

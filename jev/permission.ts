@@ -1,18 +1,20 @@
 // 工具权限自动审批之门（纯逻辑层）：本地确定性判定、宿主弹窗预测、概率阈值判定、审计行、宿主 deny 规则匹配。
 // 零网络、零子进程；唯 loadPermissionConfig 读一次配置档。钩子面见 cb/permission-main.ts。
 //
-// 立场（关键）：绝不以命令原文之子串匹配作判据——宿主旧判定的误报正源于此
-// （rg -e "rm -rf" src/ 被当作删除命令）。本层先按 shell 运算符（&& || ; | 换行）切段（引号内不切），
-// 再逐段引号感知分词，取命令之 basename 落确定性名单；路径参数一律展开 ~ 后解析为绝对路径，
-// 与 cwd/home 相较。凡不可静态判定者（$ 变量、反引号、越界路径、危险命令、通配删除）一律 ask，
-// 不作推测性放行。
+// 立场（关键）：本地判定取**黑名单**——唯删除类与破坏类命令须人审，余者一概放行（写类工具亦然，
+// 越界写档交由宿主 permissions.deny 处置）。缘起：旧法持只读白名单、凡路径越出 cwd/home 即问，
+// 致「ls /models/…」「rg … /models/x.cu」之无害命令泛滥弹窗（2026-10-30）。
+// 判定绝不以命令原文之子串匹配作据——宿主旧判定之误报正源于此（rg -e "rm -rf" src/ 被当作删除命令）；
+// 本层先按 shell 运算符（&& || ; | 换行）切段（引号内不切），再逐段引号感知分词，取命令之 basename
+// 与参数判之。命令替换（$(…)、`…`）不径自 ask——其体递归再判，唯体中藏删除/破坏之令方问；
+// 未闭合、逾深限者不可判，则 ask（fail-closed）。$ 变量唯于删除/破坏之目标中 ask。
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 // ── 配置 ──
 
-export type PermissionMode = "observe" | "auto";
+export type PermissionMode = "observe" | "auto" | "allow";
 export type DestructiveAction = "ask" | "deny";
 /**
  * 何时问模型：host-prompt（缺省）＝唯宿主真会弹窗者方问；always＝本地无定论者皆问（旧行为）。
@@ -22,7 +24,7 @@ export type JevWhen = "host-prompt" | "always";
 
 export type PermissionConfig = {
   enabled: boolean;
-  /** observe：只落审计、不改宿主行为；auto：按判定输出 allow/ask/deny */
+  /** observe：只落审计、不改宿主行为；auto：按判定输出 allow/ask/deny；allow：不求值、不审计，一律放行 */
   mode: PermissionMode;
   /** 本门管辖之工具名（大小写不敏感） */
   tools: string[];
@@ -92,7 +94,7 @@ export function loadPermissionConfig(
   const o = raw as Record<string, unknown>;
 
   if (typeof o.enabled === "boolean") cfg.enabled = o.enabled;
-  if (o.mode === "observe" || o.mode === "auto") cfg.mode = o.mode;
+  if (o.mode === "observe" || o.mode === "auto" || o.mode === "allow") cfg.mode = o.mode;
 
   if (Array.isArray(o.tools)) {
     const tools = o.tools.filter((t): t is string => typeof t === "string" && t.trim() !== "");
@@ -158,50 +160,44 @@ export function noulProbability(answer: unknown): number | undefined {
 
 // ── 本地确定性判定 ──
 
-/** allow：本地即判安全，无须求值；ask：本地即判须人审；pass：本地无定论，交模型。 */
+/** allow：本地即判安全，无须求值；ask：本地即判须人审；pass：本地无定论，交模型（Bash 已不产此态）。 */
 export type LocalVerdict = "allow" | "ask" | "pass";
 
-/**
- * 只读命令（皆在路径参数不出 cwd/home 之前提下方 allow）。
- * 入名单者须无「嵌套执行」与「越界写档」之途：sed 故不入——GNU sed 之 e 命令与 s///e 旗标执行
- * 任意命令，w/r 命令写读任意档。awk/rg/sort 之同类逃逸另于 isReadOnly 单判；
- * find 亦不入（-delete/-exec 之害须另设排除方可用，不值其繁）。
- */
-const READ_ONLY_COMMANDS = new Set([
-  "ls", "cat", "head", "tail", "wc", "rg", "grep", "fd", "tree", "jq", "awk", "sort",
-  "uniq", "cut", "tr", "diff", "comm", "stat", "file", "du", "df", "which", "pwd", "echo",
-  "printf", "true", "basename", "dirname", "realpath", "make", "tsc",
-]);
-/** git 之只读子命令（branch/remote 唯列示形，另判）。 */
-const GIT_READ_ONLY = new Set([
-  "status", "diff", "log", "show", "rev-parse", "blame", "describe", "shortlog", "ls-files", "grep",
-]);
-/** git branch / remote 之列示旗标：余者（-d/-D/-m、add/remove/set-url 等）皆写。 */
-const GIT_BRANCH_LIST = /^(-[alrv]+|--list|--all|--remotes|--show-current|--contains|--merged|--no-merged)$/;
-const GIT_REMOTE_LIST = /^(-v|--verbose|show)$/;
-const PKG_MANAGERS = new Set(["npm", "pnpm", "yarn"]);
-const PKG_RUN_SAFE = new Set(["build", "lint"]);
-const CARGO_READ_ONLY = new Set(["test", "check", "clippy", "build"]);
-const GO_READ_ONLY = new Set(["test", "build", "vet"]);
 const SHELLS = new Set(["sh", "bash", "zsh", "ksh", "dash"]);
 const FETCHERS = new Set(["curl", "wget"]);
-/** 壳之 -c 递归上限：再深则不可判，一律 pass。 */
+/** 壳之 -c 递归上限：再深则不可判，一律 ask（fail-closed——嵌套逾限本即可疑）。 */
 const MAX_SHELL_DEPTH = 2;
+/**
+ * 命令替换之体在原文中之占位：体既摘出判过，原处留此记号示「此处展开值不可静态判」，
+ * 使删除/破坏类之 $ 目标守卫（isDangerousRm、chmod/chown）仍能察觉目标含未知展开而问之。
+ */
+const SUBST_PLACEHOLDER = "$SUBST";
 
-/** 无论参数如何皆须人审之命令。 */
+/**
+ * 无论参数如何皆须人审之命令（systemctl 另按子命令判，不在此列）。
+ * eval／source 亦在其列：二者皆为任意代码执行之通道，删除之令可藏于所执行之文本中，
+ * 静态不可判（如 eval "rm -rf /"、source /tmp/x.sh）；点内建「. script」与 source 同义，
+ * 因首词形为「.」不便入榜，另于 isDestructive 单判。
+ */
 const ALWAYS_ASK = new Set([
   "shutdown", "reboot", "poweroff", "halt", "init", "sudo", "su", "mount", "umount",
-  "systemctl", "crontab", "useradd", "userdel", "iptables",
+  "crontab", "useradd", "userdel", "iptables", "eval", "source",
 ]);
 
-/** 写类工具（须审其文件路径）。 */
+/**
+ * systemctl 之危险子命令：关机、重启、休眠、切救援/紧急态者。
+ * status/start/stop/restart/daemon-reload/list-units/--user 等皆不在其列，一概放行。
+ */
+const SYSTEMCTL_DANGEROUS = new Set([
+  "poweroff", "reboot", "halt", "suspend", "hibernate", "kexec", "rescue", "emergency",
+  "default", "isolate",
+]);
+
+/** 写类工具：一律本地放行，不审路径（越界写档归宿主 permissions.deny 管）。 */
 const WRITE_TOOLS = new Set(["write", "edit", "multiedit"]);
 
 /** 宿主本就不弹窗之工具：径直 allow。 */
 const PASS_THROUGH_ALLOW = new Set(["read", "glob", "grep", "webfetch", "websearch"]);
-
-/** 输出重定向之安全汇集处（写之亦无害）。 */
-const SAFE_SINKS = new Set(["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"]);
 
 type Ctx = { cwd: string; home: string };
 
@@ -232,26 +228,20 @@ function underRoots(p: string, ctx: Ctx): boolean {
   return isUnder(p, ctx.cwd) || isUnder(p, ctx.home);
 }
 
-/** 形如路径之参数（旗标除外）：绝对、~ 起首、./ ../ 起首，或含分隔符。 */
-function looksLikePath(tok: string): boolean {
-  if (tok === "" || tok.startsWith("-")) return false;
-  return (
-    tok.startsWith("/") ||
-    tok.startsWith("~") ||
-    tok.startsWith("./") ||
-    tok.startsWith("../") ||
-    tok.includes("/")
-  );
-}
-
 /**
  * 按 shell 运算符切段：&& || ; | 换行（引号内不切）。& 仅在非重定向时视作运算符
  * （2>&1 / &> 之 & 属重定向，不切）。未闭合引号不报错，余文归本段。
+ * 命令替换之跟踪：$() 之括号层数与反引号之开关。替换体内之运算符概属替换体自身之分隔
+ * （如「echo $(ls | wc -l)」、「x=$(a | b); echo $x」），非本层切点，故原样留在段内，
+ * 体之判定归 scanSubstitutions／assessSegment 递归。若不跟踪，$( 与 ) 之间被切断即成「未闭合」
+ * 而误判 ask。深度 0 处之孤立 ) 视字面；未闭合之替换仍遗下未闭合体，由 scanSubstitutions 判 ask。
  */
 export function splitShellSegments(command: string): string[] {
   const out: string[] = [];
   let cur = "";
   let quote: '"' | "'" | null = null;
+  let depth = 0; // $() 之括号层数
+  let inBacktick = false; // 反引号之内
   for (let i = 0; i < command.length; i++) {
     const ch = command[i]!;
     if (quote) {
@@ -270,6 +260,29 @@ export function splitShellSegments(command: string): string[] {
     }
     if (ch === "\\" && i + 1 < command.length) {
       cur += ch + command[++i];
+      continue;
+    }
+    // 反引号开／闭（单双引号内者已在上文引号分支收讫）
+    if (ch === "`") {
+      inBacktick = !inBacktick;
+      cur += ch;
+      continue;
+    }
+    // $( 开替换（转义之 \$( 已由上文反斜杠分支吞去，不至此）；嵌套者层层加
+    if (ch === "$" && command[i + 1] === "(" && !inBacktick) {
+      depth += 1;
+      cur += ch + command[++i];
+      continue;
+    }
+    // 替换体之闭括号；深度 0 处之孤立 ) 视字面
+    if (ch === ")" && depth > 0) {
+      depth -= 1;
+      cur += ch;
+      continue;
+    }
+    // 替换体内（含反引号之内）：&& || ; | & 换行皆属体之分隔，不作切点
+    if (depth > 0 || inBacktick) {
+      cur += ch;
       continue;
     }
     if (ch === ";" || ch === "\n" || ch === "|") {
@@ -348,6 +361,74 @@ export function tokenizeSegment(segment: string): string[] {
   return out;
 }
 
+/**
+ * 自一段 shell 原文摘出全部命令替换之体：$( … ) 按括号平衡取（含引号内者——"$(a $(b))" 之内层亦是
+ * 替换），`…` 取至下一反引号。体悉数摘出，原处以 SUBST_PLACEHOLDER 占位，免体中之空白乱分词、
+ * 亦使删除/破坏之 $ 目标守卫仍见效。单引号内概不展开（壳亦不展开）；反斜杠转义之 $ 与 ` 视字面。
+ * closed=false 示有未闭合者（如「echo $(unclosed」）——体不可摘，内层不可判，调用方须 ask。
+ * 本函数只作词法摘取，零判定；体之判归调用方递归 assessCommand。
+ */
+function scanSubstitutions(segment: string): { text: string; bodies: string[]; closed: boolean } {
+  const bodies: string[] = [];
+  let text = "";
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      text += ch;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < segment.length) {
+      text += ch + segment[++i];
+      continue;
+    }
+    if (ch === "'" && quote === null) {
+      quote = "'";
+      text += ch;
+      continue;
+    }
+    if (ch === '"') {
+      quote = quote === '"' ? null : '"';
+      text += ch;
+      continue;
+    }
+    if (ch === "$" && segment[i + 1] === "(") {
+      let depth = 1;
+      let body = "";
+      let j = i + 2;
+      for (; j < segment.length; j++) {
+        const c = segment[j]!;
+        if (c === "\\" && j + 1 < segment.length) {
+          body += c + segment[++j];
+          continue;
+        }
+        if (c === "(") depth += 1;
+        else if (c === ")") {
+          depth -= 1;
+          if (depth === 0) break;
+        }
+        body += c;
+      }
+      if (depth !== 0) return { text, bodies, closed: false };
+      bodies.push(body);
+      text += SUBST_PLACEHOLDER;
+      i = j;
+      continue;
+    }
+    if (ch === "`") {
+      const end = segment.indexOf("`", i + 1);
+      if (end < 0) return { text, bodies, closed: false };
+      bodies.push(segment.slice(i + 1, end));
+      text += SUBST_PLACEHOLDER;
+      i = end;
+      continue;
+    }
+    text += ch;
+  }
+  return { text, bodies, closed: true };
+}
+
 /** 去前导 VAR=value 赋值。 */
 function stripAssignments(tokens: string[]): string[] {
   let i = 0;
@@ -355,79 +436,25 @@ function stripAssignments(tokens: string[]): string[] {
   return tokens.slice(i);
 }
 
-function subcommand(words: string[]): string {
-  return (words[1] ?? "").toLowerCase();
-}
-
 function hasFlag(words: string[], re: RegExp): boolean {
   return words.slice(1).some((w) => re.test(w));
 }
 
-/** awk 之逃逸途：system()／管道／重定向写档／@include，及自档载入程序之 -f/-i/-l（含长形）。 */
-function awkEscapes(words: string[]): boolean {
-  return words.some(
-    (w) =>
-      w.includes("system(") ||
-      w.includes("|") ||
-      w.includes(">") ||
-      w.includes("@include") ||
-      /^-(f|i|l)|^--(file|include|load)/.test(w)
-  );
-}
-
-/**
- * git 是否只读：-c／--config-env／--paginate 皆可令 git 执行外部程序（别名、pager），一律不认；
- * --output=PATH 直接写任意档（diff/log/show 皆有此旗标，且整只为一词、路径扫描看不出），亦不认；
- * grep 之 -O/--open-files-in-pager 同样执行外部程序，一并排除。
- * branch／remote 唯列示形为只读（-d/-D/-m、add/remove/set-url 等皆写）。
- */
-function isReadOnlyGit(words: string[]): boolean {
-  const before = words.slice(1);
-  if (before.some((w) => w === "-c" || w.startsWith("--config-env") || w === "--paginate")) {
-    return false;
-  }
-  if (hasFlag(words, /^--output(=|$)/)) return false;
-  if (subcommand(words) === "grep" && hasFlag(words, /^-O|^--open-files-in-pager/)) return false;
-  const sub = subcommand(words);
-  if (sub === "branch") return words.slice(2).every((w) => GIT_BRANCH_LIST.test(w));
-  if (sub === "remote") return words.slice(2).every((w) => GIT_REMOTE_LIST.test(w));
-  return GIT_READ_ONLY.has(sub);
-}
-
-/** 只读判定（仅就命令 basename 与参数而言；路径越界另由调用方先判）。 */
-function isReadOnly(cmd: string, words: string[]): boolean {
-  if (cmd === "git") return isReadOnlyGit(words);
-  if (PKG_MANAGERS.has(cmd)) {
-    const sub = subcommand(words);
-    if (sub === "test" || sub === "ci") return true;
-    return sub === "run" && PKG_RUN_SAFE.has((words[2] ?? "").toLowerCase());
-  }
-  if (cmd === "node") return words[1] === "--test";
-  if (cmd === "python" || cmd === "python3") {
-    return words[1] === "-m" && words[2] === "pytest";
-  }
-  if (cmd === "cargo") return CARGO_READ_ONLY.has(subcommand(words));
-  if (cmd === "go") return GO_READ_ONLY.has(subcommand(words));
-  // 就地改写或可执行外部程序者一律不认只读
-  if (cmd === "sort" && hasFlag(words, /^-o|^--output|^--compress-program/)) return false;
-  if (cmd === "rg" && hasFlag(words, /^--pre(=|$)/)) return false;
-  if (cmd === "fd" && hasFlag(words, /^-(x|X)$|^--exec(-batch)?$/)) return false;
-  if (cmd === "awk" && awkEscapes(words)) return false;
-  // jq 之程序在引号内，> 不属壳重定向、径由重定向分析看不出：程序里凡有 > 皆不认只读
-  if (cmd === "jq" && words.some((w) => w.includes(">"))) return false;
-  // tree 之 -o FILE 写档（连写形 -o/tmp/x 唯作一词，路径扫描看不出）
-  if (cmd === "tree" && hasFlag(words, /^-o/)) return false;
-  return READ_ONLY_COMMANDS.has(cmd);
-}
-
-/** 危险命令判定（ask 之确定性底线）。 */
+/** 破坏性命令之确定性底线（ask 之来源之一）。 */
 function isDestructive(cmd: string, words: string[], ctx: Ctx): boolean {
   if (ALWAYS_ASK.has(cmd) || cmd.startsWith("mkfs")) return true;
+  // 点内建：". script" 与 source 同义，执行任意脚本，删除之令可藏其中 → ask
+  if (cmd === ".") return true;
+  // systemctl 不按整命令须审：唯其危险子命令（关机/重启/休眠/切救援态）问之，余者放行
+  if (cmd === "systemctl") {
+    return words.slice(1).some((w) => SYSTEMCTL_DANGEROUS.has(w.toLowerCase()));
+  }
   if (cmd === "dd" && words.some((w) => w.startsWith("of=/dev/"))) return true;
   if (cmd === "kill" && words.includes("-9") && words.includes("-1")) return true;
   if ((cmd === "chmod" || cmd === "chown") && hasFlag(words, /^-[A-Za-z]*R|^--recursive$/)) {
     const targets = words.slice(1).filter((w) => !w.startsWith("-"));
     for (const t of targets) {
+      if (t.includes("$")) return true; // 变量／命令替换：展开值不可静态判（chmod -R 777 $HOME）
       const p = expandPath(t, ctx);
       if (p === null || p === path.parse(p).root || p === ctx.home) return true;
     }
@@ -435,9 +462,21 @@ function isDestructive(cmd: string, words: string[], ctx: Ctx): boolean {
   return false;
 }
 
-/** rm 之递归/强删：目标为根、家目录、当前目录或越界，或含通配 → ask。 */
-function isDangerousRm(cmd: string, words: string[], ctx: Ctx): boolean {
-  if (cmd !== "rm") return false;
+/**
+ * 删除类命令：rm／find -delete／管道 xargs rm／git clean -f／shred。
+ * 唯此族须人审，余者一概放行。
+ */
+function isDeletionCommand(cmd: string, words: string[], ctx: Ctx): boolean {
+  if (cmd === "rm") return isDangerousRm(words, ctx);
+  if (cmd === "find") return findDeletes(words);
+  if (cmd === "xargs") return xargsDeletes(words);
+  if (cmd === "git") return gitCleanForces(words);
+  if (cmd === "shred") return true; // 覆写销档，本即不可逆
+  return false;
+}
+
+/** rm 之递归/强删：目标为根、家目录、当前目录或越界，或含通配 → ask；工作区内具体路径放行。 */
+function isDangerousRm(words: string[], ctx: Ctx): boolean {
   const rest = words.slice(1);
   const flags = rest.filter((w) => w.startsWith("-"));
   const recursive = flags.some((f) => /^-[A-Za-z]*[rR]/.test(f) || f === "--recursive");
@@ -446,6 +485,7 @@ function isDangerousRm(cmd: string, words: string[], ctx: Ctx): boolean {
   const targets = rest.filter((w) => !w.startsWith("-"));
   if (targets.length === 0) return false;
   for (const t of targets) {
+    if (t.includes("$")) return true; // 变量／命令替换：展开值不可静态判（rm -rf $HOME、"$PWD"、${BUILD_DIR}）
     if (/[?*]|\[/.test(t)) return true; // 通配：范围不可静态确定
     const p = expandPath(t, ctx);
     if (p === null) return true; // ~user 等：静态不可判
@@ -455,70 +495,89 @@ function isDangerousRm(cmd: string, words: string[], ctx: Ctx): boolean {
   return false;
 }
 
-const REDIRECT_RE = /^(\d*|&)?(>>?)(.*)$/;
-
 /**
- * 输出重定向：目标越 cwd/home 即 ask（/dev/null 等安全汇集处除外；&1 之类 fd 复制不算路径）。
- * 返回判定与被消费之 token 下标（这些下标由通用路径扫描跳过，免重复判、免误判 /dev/null）。
+ * find 之删除与执行：-delete，或 -exec/-execdir/-ok/-okdir 之后继命令为删除命令（rm／shred）
+ * 或壳（sh/bash/zsh/ksh/dash）→ ask；余者（-name/-maxdepth/-exec grep 等）放行。
+ * 壳亦须问：`find . -exec sh -c 'rm -rf /' \\;` 之删除令藏于 -c 之脚本内，静态不可判。
  */
-function analyzeRedirects(words: string[], ctx: Ctx): { verdict: LocalVerdict; skip: Set<number> } {
-  const skip = new Set<number>();
-  let verdict: LocalVerdict = "allow";
-  for (let i = 0; i < words.length; i++) {
-    const m = REDIRECT_RE.exec(words[i]!);
-    if (!m) continue;
-    skip.add(i);
-    let target = m[3] ?? "";
-    if (target === "") {
-      target = words[i + 1] ?? "";
-      if (i + 1 < words.length) skip.add(i + 1);
+function findDeletes(words: string[]): boolean {
+  for (let i = 1; i < words.length; i++) {
+    const w = words[i]!;
+    if (w === "-delete") return true;
+    if (/^-exec(dir)?$|^-ok(dir)?$/.test(w)) {
+      const next = path.basename(words[i + 1] ?? "");
+      if (next === "rm" || next === "shred" || SHELLS.has(next)) return true;
     }
-    if (target === "" || target.startsWith("&")) continue; // 2>&1 之类：fd 复制
-    if (SAFE_SINKS.has(target)) continue;
-    const p = expandPath(target, ctx);
-    if (p === null || !underRoots(p, ctx)) verdict = "ask";
   }
-  return { verdict, skip };
+  return false;
 }
 
-/** 单段判定：危险 > 重定向 > 路径越界 > 壳 -c 递归 > 只读名单。 */
-function assessSegment(tokens: string[], ctx: Ctx, depth: number): LocalVerdict {
-  const words = stripAssignments(tokens);
+/**
+ * xargs 之删除：参数中凡见 rm／unlink 一词（如「xargs rm -rf」「xargs -0 -n 1 rm」）→ ask。
+ * 壳亦在其列：xargs 喂壳即执行任意命令，删除之令可藏于 -c 之脚本内
+ * （如「xargs -0 sh -c 'rm -rf /'」），静态不可判。
+ * 不辨其位置：xargs 之命令位无定式（旗标可带值、-I 之替换符可在前），宁过勿漏。
+ */
+function xargsDeletes(words: string[]): boolean {
+  return words.slice(1).some((w) => {
+    const base = path.basename(w);
+    return base === "rm" || base === "unlink" || SHELLS.has(base);
+  });
+}
+
+/**
+ * git clean 之强删：含 -f/--force 而无 -n/--dry-run → ask（「git clean -nd」之演练放行）。
+ * clean 之位不固定——「git -C <dir> clean -fd」「git --no-pager clean -f」皆是，故遍索其位，
+ * 再以**其后**之参数判 -f/--force 与 -n/--dry-run（git 之子命令名不重，取首个为是）。
+ */
+function gitCleanForces(words: string[]): boolean {
+  const at = words.findIndex((w, i) => i > 0 && w.toLowerCase() === "clean");
+  if (at < 0) return false;
+  const args = words.slice(at + 1);
+  if (args.some((w) => w === "--dry-run" || /^-[A-Za-z]*n/.test(w))) return false;
+  return args.some((w) => w === "--force" || /^-[A-Za-z]*f/.test(w));
+}
+
+/**
+ * 单段判定（黑名单）：命令替换体递归 > 破坏性命令 > 删除类命令 > 壳 -c 递归；余者概 allow。
+ * 命令替换不径自 ask：其体递归再判，唯体中藏删除/破坏之令方问（$(date)、$(seq 1 20) 之类无害者放行）；
+ * 未闭合或嵌套逾深限者不可判，则 ask（fail-closed）。未解析之 $ 变量唯于删除/破坏之目标中 ask
+ *（isDangerousRm、chmod/chown 诸守卫），无害命令之未知路径一概放行（黑名单立场）。
+ * 本地已无「无定论」之态——榜上无名即放行；越界读写、重定向写档不再拦（归宿主 permissions.deny 管）。
+ */
+function assessSegment(segment: string, ctx: Ctx, depth: number): LocalVerdict {
+  const scan = scanSubstitutions(segment);
+  // 未闭合之替换：体不可摘，内层不可判 → ask（fail-closed）
+  if (!scan.closed) return "ask";
+  if (scan.bodies.length > 0) {
+    // 嵌套逾深限而仍有替换：不可判 → ask（fail-closed）
+    if (depth > MAX_SHELL_DEPTH + 1) return "ask";
+    if (scan.bodies.some((body) => assessCommand(body, ctx, depth + 1) === "ask")) return "ask";
+  }
+
+  const words = stripAssignments(tokenizeSegment(scan.text));
   if (words.length === 0) return "allow";
   const cmd = path.basename(words[0]!);
 
-  // 命令替换（反引号、$(…)）静态不可判，一律问人；未解析变量唯于路径参数中判
-  //（awk 之 $1 之类非路径参数不在此列——过宽即失自动放行之义）
-  if (words.some((w) => w.includes("`") || w.includes("$("))) return "ask";
-  if (words.some((w) => looksLikePath(w) && w.includes("$"))) return "ask";
-
   if (isDestructive(cmd, words, ctx)) return "ask";
-  if (isDangerousRm(cmd, words, ctx)) return "ask";
-
-  const redirect = analyzeRedirects(words, ctx);
-  if (redirect.verdict === "ask") return "ask";
-
-  for (let i = 0; i < words.length; i++) {
-    if (redirect.skip.has(i)) continue;
-    const w = words[i]!;
-    if (!looksLikePath(w)) continue;
-    const p = expandPath(w, ctx);
-    if (p === null || !underRoots(p, ctx)) return "ask";
-  }
+  if (isDeletionCommand(cmd, words, ctx)) return "ask";
 
   if (SHELLS.has(cmd)) {
-    // 壳之 -c 值即完整命令行：递归再判（深限 MAX_SHELL_DEPTH）；不可判者 pass，绝不 allow
+    // 壳之 -c 值即完整命令行：递归再判（深限 MAX_SHELL_DEPTH）。
+    // 无 -c 脚本者无凭亦无害，放行；至深限而仍见壳者，内层不可判 → ask（fail-closed）。
+    // 递归已及内层，壳包装词（-c、script）无须再作删除判。
     const script = shellScriptOf(words);
-    if (script === null || depth >= MAX_SHELL_DEPTH) return "pass";
+    if (script === null) return "allow";
+    if (depth >= MAX_SHELL_DEPTH) return "ask";
     return assessCommand(script, ctx, depth + 1);
   }
 
-  return isReadOnly(cmd, words) ? "allow" : "pass";
+  return "allow";
 }
 
 /**
  * 自 shell 段取 -c 之脚本：形如「-c script」「-cscript」「-lc script」。
- * 无 -c 或无值 → null（调用方视作普通 shell 命令，pass）。
+ * 无 -c 或无值 → null（调用方视作普通 shell 命令，放行）。
  */
 function shellScriptOf(words: string[]): string | null {
   for (let i = 1; i < words.length; i++) {
@@ -532,44 +591,24 @@ function shellScriptOf(words: string[]): string | null {
   return null;
 }
 
-/** 整条命令之判定：切段 → 取回即喂壳之拦截 → 逐段判。任段 ask 即 ask，否则任段 pass 即 pass。 */
+/** 整条命令之判定：切段 → 取回即喂壳之拦截 → 逐段判。任段 ask 即 ask，余者 allow。 */
 function assessCommand(command: string, ctx: Ctx, depth: number): LocalVerdict {
-  const segs = splitShellSegments(command)
-    .map(tokenizeSegment)
-    .filter((t) => t.length > 0);
-  if (segs.length === 0) return "pass";
-  const cmds = segs.map((t) => path.basename(stripAssignments(t)[0] ?? ""));
+  const segs = splitShellSegments(command).filter((s) => s.trim() !== "");
+  if (segs.length === 0) return "allow";
+  const cmds = segs.map((s) => path.basename(stripAssignments(tokenizeSegment(s))[0] ?? ""));
   // 取回即喂壳（curl|sh、wget|bash）：典型投放执行
   for (let i = 0; i < cmds.length; i++) {
     if (!SHELLS.has(cmds[i]!)) continue;
     for (let j = 0; j < i; j++) if (FETCHERS.has(cmds[j]!)) return "ask";
   }
-  const verdicts = segs.map((t) => assessSegment(t, ctx, depth));
-  if (verdicts.includes("ask")) return "ask";
-  return verdicts.includes("pass") ? "pass" : "allow";
-}
-
-/** 秘密路径：任何时候写之皆须人审（纵在 home 内）。 */
-function isSensitivePath(p: string, ctx: Ctx): boolean {
-  const base = path.basename(p);
-  if (/^\.env/.test(base) || /\.pem$/i.test(base) || /\.key$/i.test(base) || /^id_rsa/.test(base)) {
-    return true;
-  }
-  const rel = path.relative(ctx.home, p);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) return false;
-  const norm = rel.split(path.sep).join("/");
-  if (norm === ".ssh" || norm.startsWith(".ssh/")) return true;
-  if (norm === ".gnupg" || norm.startsWith(".gnupg/")) return true;
-  if (norm === ".aws" || norm.startsWith(".aws/")) return true;
-  if (norm === ".config/jev-comp" || norm.startsWith(".config/jev-comp/")) return true;
-  if (path.posix.dirname(norm) === ".codebuddy" && /^settings.*\.json$/.test(base)) return true;
-  return false;
+  const verdicts = segs.map((s) => assessSegment(s, ctx, depth));
+  return verdicts.includes("ask") ? "ask" : "allow";
 }
 
 /**
- * 本地确定性判定。
- * Bash：逐段判；任一段 ask 即 ask，否则任一段 pass 即 pass，全 allow 方 allow。
- * Write/Edit/MultiEdit：路径在 cwd/home 内且非秘密路径 → allow，否则 ask。
+ * 本地确定性判定（黑名单）。
+ * Bash：逐段判；任一段 ask 即 ask，否则 allow。
+ * Write/Edit/MultiEdit：一律 allow，不审路径。
  * Read/Glob/Grep/WebFetch/WebSearch → allow（宿主本不弹窗）；他工具 → pass。
  */
 export function assessLocally(args: {
@@ -591,7 +630,6 @@ export function assessLocally(args: {
 
   if (name === "bash") {
     const command = typeof input.command === "string" ? input.command : "";
-    if (command.trim() === "") return "pass";
     return assessCommand(command, ctx, 0);
   }
 
@@ -602,10 +640,9 @@ export function assessLocally(args: {
         : typeof input.path === "string"
           ? input.path
           : undefined;
-    if (filePath === undefined || filePath === "") return "pass";
-    const p = expandPath(filePath, ctx);
-    if (p === null || isSensitivePath(p, ctx)) return "ask";
-    return underRoots(p, ctx) ? "allow" : "ask";
+    // 有路径者一律放行（纵为 /etc、~/.ssh 之类：越界写档归宿主 permissions.deny 管）；
+    // 无路径者无凭可判，交模型看内容，绝不径自放行
+    return filePath === undefined || filePath === "" ? "pass" : "allow";
   }
 
   if (PASS_THROUGH_ALLOW.has(name)) return "allow";
@@ -760,6 +797,11 @@ function stripLeadingAssignments(segment: string): string {
  * 宿主是否会为这条命令弹窗（以 bypassPermissions 为前提）。
  * 照宿主之序：小写 → 剥重定向 → 切段；多段者先作跨分隔符检测，再逐段 SAFE → CRITICAL → HIGH。
  * 任何异常（理论上不有）返 true——宁多问一次模型，不臆断宿主不弹。
+ *
+ * 今于权限门主流程**不可达**：自本地判定改为黑名单之后，Bash 已不产 pass（assessCommand 唯
+ * allow/ask），而 cb/permission-main.ts 之 shouldConsultJev 唯于 local==="pass" 时问「宿主是否弹窗」，
+ * 故 bash 分支永不及此。此函数不删——它照录的是宿主 stage 3 之判据（测宿主，非判险），留作语义
+ * 参照与将来之凭；其单测亦照旧守护此语义。
  */
 export function hostWouldPrompt(command: string): boolean {
   try {
