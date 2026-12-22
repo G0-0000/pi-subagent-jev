@@ -94,4 +94,4 @@ Claude Code 之 `host-prompt` 现对每个本地无定论调用皆问 JEV（其�
 
 ## 许可
 
-MIT
+[MITNC-1.0](LICENSE)（MIT + NO CLAUDE License，源码可用协议）

@@ -221,7 +221,7 @@ Zero npm dependencies; runs on Node's built-in test runner. To recalibrate the j
 
 ## License
 
-MIT
+[MITNC-1.0](../LICENSE) (MIT + NO CLAUDE License; source-available)
 
 ---
 
@@ -400,4 +400,4 @@ npm test
 
 ### 许可证
 
-MIT
+[MITNC-1.0](../LICENSE)（MIT + NO CLAUDE License，源码可用协议）

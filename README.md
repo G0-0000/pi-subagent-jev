@@ -94,4 +94,4 @@ Sample: [examples/auto-approve.sample.json](examples/auto-approve.sample.json).
 
 ## License
 
-MIT
+[MITNC-1.0](LICENSE) (MIT + NO CLAUDE License; source-available)
