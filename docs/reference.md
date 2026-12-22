@@ -118,6 +118,11 @@ Rules live in `~/.pi/agent/jev-comp/compliance-rules.json` (schema sample: [exam
 
 Every evaluation — allowed or blocked — is appended to `~/.pi/agent/jev-comp/audit.jsonl` (one JSON object per line).
 
+On **pi**, parallel batches and scripted workflows are also audited:
+
+- **`subagent({ tasks: [...] })`**: items are audited concurrently (including per-item thinking-depth adjustment when neither top-level nor per-item `model` is set). Blocked items are filtered out in place before launch so healthy siblings still start cleanly, and a trailing notice listing rejected (and any `warn`) items is appended to the `subagent` tool result. The whole call is blocked only when every item is rejected.
+- **`subagent_workflow` and `options.chain` (`subagent_launch`)**: audited per child via the nested `subagent_launch` hook. Children belonging to an already-audited `subagent({ tasks })` call are skipped via `parentToolCallId` (no double-auditing), `resume` follow-ups are skipped, and thinking-depth `model` rewrites are skipped because `pi-subagents` ignores `model` edits on `subagent_launch`. A `block` refuses only that child (siblings keep running and `pi-subagents` emits its incremental child failure notice immediately); a `warn` writes `audit.jsonl` and delivers an immediate follow-up notice via `pi.sendMessage` (`{ triggerTurn: true, deliverAs: "followUp" }`).
+
 #### Audit fields
 
 Every audit line carries the constant fields `ts`, `agent`, `task_excerpt` (task truncated to 200 characters), `model`, `rules` and `verdict`, plus `latency_ms`. Conditionally: `blocked` (array of violating rule ids — present when rules fired, in either mode), `error` (fail-open error description), `probs` (rule id → raw probability, only when `_global.auditProbabilities` is `true`), `action` (`"warn"` — present only on warn-mode violations), and `upstream` + `failover` (whenever the request was anything other than a plain first-upstream success — a real switch, a cooldown skip, or a fallback to the first upstream; `failover` records carry `status` / `kind` / `ms` for failed attempts and `retryAfterMs` when a 429 reported `Retry-After`, while skipped levels are recorded as `{name, kind: "cooldown"}` with no `status`/`ms`, and a fallback attempt is marked `fallback: true`). A successful fallback carries `upstream` + `fallback: true` and no `failover` array. Rows where the whole chain failed carry the `failover` attempts alongside `error`, without `upstream`. Rows with neither a switch nor a fallback carry none of these keys. API keys are never logged.
@@ -303,6 +308,11 @@ JEV_AI_MODEL=optional-model-override
 规则置于 `~/.pi/agent/jev-comp/compliance-rules.json`（schema 样例：[examples/compliance-rules.sample.json](../examples/compliance-rules.sample.json)）。顶层 `_questions` 为一问一条的**自含**问句库：每项 `{ label?, instructions, criteria?, blockWhen, threshold, message }`——问句正文、可选 `{true, false}` 答支判据、向性（`below`/`above`）、0–1 概率阈值与违规文案同居一条；`label` 仅供人读、代码忽略。各 agent 组只需列出适用之问句编号：`"rules": ["Q001", "Q002"]`。顶层保留键 `_all` 所列编号为**全局问句——凡派单皆查**，无专属组之 agent 亦然（其 state 述语固定为 `a sub-agent`）；全局与组内编号并集去重（全局在前）。约定全局问句号以 `G` 冠（如 `G001`）。保留键 `_global`（全局开关，如 `{ "auditProbabilities": true }`）、`_questions`、`_all` 皆不视作 agent 名。非法问句条目与非字符串/悬空/重复编号皆静默忽略（fail-open）。各组亦可设 `"mode": "warn"`（缺省 `"block"`）：**warn 模式**下命中规则不阻断——违规清单作为末位提示追加于 subagent 工具结果（异步派单追加于带 run id 的启动回执，及时可见、子 agent 尚可中断；阻塞派单追加于子 agent 最终输出，属事后复核），由主 agent 自决。`_global.mode` 定全局缺省（如观察期置 `"warn"` 试水），组级 `mode` 覆盖之；非法值静默回 `block`。**代码零内建规则：无配置档即零检查（fail-open）。** 配置档经包内 skill（言「配置 subagent 规则」）创建或手书——样例仅示 schema，非部署之源。改后于 pi 内 `/reload`。
 
 每次求值——放行或拦截——皆追加于 `~/.pi/agent/jev-comp/audit.jsonl`（每行一 JSON 对象）。
+
+在 **pi** 宿主上，并行批派与工作流子代理亦纳入审核：
+
+- **`subagent({ tasks: [...] })`**：逐项并发审核（顶层与项级均未显式传 `model` 时，逐项参与思考深度调档）。部分违规时在启动前原地剔除违规项，合规兄弟任务照常派发，并将剔除清单（及任何 `warn` 提示）附到本次 `subagent` 工具结果尾部；仅当全部被拒时才整批 `block`。
+- **`subagent_workflow` 与 `options.chain`（`subagent_launch`）**：经嵌套 `subagent_launch` 钩子逐子代理审核。已由顶层 `subagent({ tasks })` 审过的批次按 `parentToolCallId` 精确跳过（不双审）；`resume` 续跑追问跳过；因宿主忽略 `subagent_launch` 上的 `model` 改写，不做思考深度调档。`block` 仅拒该子代理（兄弟任务照常运行，宿主立即发出增量失败通知）；`warn` 落 `audit.jsonl` 并通过 `pi.sendMessage`（`{ triggerTurn: true, deliverAs: "followUp" }`）即时通知主会话。
 
 #### 审计字段
 

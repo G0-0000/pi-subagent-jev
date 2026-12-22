@@ -5,7 +5,7 @@
  * 注册子 agent capability ceiling。不注入提示词。
  *
  * 子会话判别双原语：PI_SUBAGENT_CHILD=1（异步 runner）＋档径
- * （run-<N>/session.jsonl 或 forks/<名>.jsonl）。命中即不启用。
+ * （run-<N>/session.jsonl 或 forks/[<runId>/]<名>.jsonl）。命中即不启用。
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -75,7 +75,7 @@ function isSubagentChild(): boolean {
 function isChildSessionFile(sessionFile: string | null | undefined): boolean {
   if (!sessionFile) return false;
   return /[\\/][^/\\]+[\\/]run-\d+[\\/]session\.jsonl$/.test(sessionFile)
-      || /[\\/]forks[\\/][^/\\]+\.jsonl$/.test(sessionFile);
+      || /[\\/]forks[\\/](?:[^/\\]+[\\/])?[^/\\]+\.jsonl$/.test(sessionFile);
 }
 
 interface CapabilityCeilingModule {

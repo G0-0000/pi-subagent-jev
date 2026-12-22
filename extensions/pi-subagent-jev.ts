@@ -1,8 +1,12 @@
 // pi-subagent-jev 单扩展：jev_ask 工具 ＋ subagent 派单合规拦截。
 // 工具部分：对一份 state 并行求值类型化问题（jev_ask）。
-// 拦截部分：钩 tool_call 事件拦截他扩展注册的 subagent 工具。
-//   拦截式：await 审核结果，命中违规即返 { block: true, reason }，subagent 不召唤，
+// 拦截部分：钩 tool_call 事件拦截他扩展注册的 subagent 与 subagent_launch 工具。
+//   单发 subagent({ agent, task })：await 审核结果，命中违规即返 { block: true, reason }，subagent 不召唤，
 //   reason 作为错误结果返给主 agent；不命中则放行。审核结果一律追加 ~/.pi/agent/jev-comp/audit.jsonl。
+//   批派 subagent({ tasks: [...] })：并发逐项审核（含思考深度调档）；部分违规时原地剔除违规项，健康项照常派发，
+//   被剔除说明与 warn 提示一并附到 tool_result 尾部；全部违规则整批 block。放行批次登记 toolCallId 供去重。
+//   工作流 subagent_launch（覆盖 subagent_workflow 与 options.chain）：按 parentToolCallId 跳过已审批次、
+//   跳过 resume 续跑、不做思考深度改写（宿主忽略 model 改动）；block 仅拒该子代理，warn 即时 sendMessage（followUp）。
 // 观察式（v0.9.0，可选模式）：mode "warn" 时命中不拦、派单照常进行，违规清单暂存于
 //   toolCallId（WarningStore），并在该派单之 tool_result 事件上追加一段提示文本（fail-open）。
 // fail-open：JEV 出错、配置档（~/.pi/agent/jev-comp/compliance-rules.json）出错、任何异常皆放行。
@@ -28,6 +32,13 @@ import {
   type BuiltinClassifyFn,
 } from "../jev/builtin-transport.ts";
 import { WarningStore } from "../jev/warning-store.ts";
+import {
+  AuditedBatchStore,
+  formatWorkflowBlockReason,
+  formatWorkflowWarnNotice,
+  settleBatchDispatch,
+  type BatchItemOutcome,
+} from "../jev/batch-dispatch.ts";
 import {
   acceptSessionId,
   DispatchFeedbackStore,
@@ -97,7 +108,7 @@ const DEFAULT_PROBE_QUESTIONS = {
  * 主/子判别双原语（与 orchestrator-main 同一判别，此处小量复制、互不依赖）：
  * ① PI_SUBAGENT_CHILD === "1" —— 仅异步 subagent-runner 子进程模块顶层设置，主进程永不置 1；
  * ② 子会话档径 —— 前台/后台 fresh 子会话档恒为 <...>/<runId>/run-<N>/session.jsonl，
- * fork 子会话档恒为 <...>/<父档基名>/forks/<名>.jsonl；主会话档为扁平 <...>.jsonl，两形皆不中。
+ * fork 子会话档恒为 <...>/<父档基名>/forks/[<runId>/]<名>.jsonl；主会话档为扁平 <...>.jsonl，两形皆不中。
  * 误中方向 fail-safe 向「不武装监控」——绝不影响派单门与 jev_ask。
  */
 function isSubagentChild(): boolean {
@@ -107,7 +118,7 @@ function isSubagentChild(): boolean {
 function isChildSessionFile(sessionFile: string | null | undefined): boolean {
   if (!sessionFile) return false;
   return /[\\/][^/\\]+[\\/]run-\d+[\\/]session\.jsonl$/.test(sessionFile)
-      || /[\\/]forks[\\/][^/\\]+\.jsonl$/.test(sessionFile);
+      || /[\\/]forks[\\/](?:[^/\\]+[\\/])?[^/\\]+\.jsonl$/.test(sessionFile);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -115,6 +126,8 @@ export default function (pi: ExtensionAPI) {
   const config = loadRuleSets(RULES_PATH);
   // block 所有权只活在本扩展实例。不做模块全局，避免跨实例/重载后仍投影旧拒绝。
   const blockedDispatches = new DispatchFeedbackStore();
+  // 已由顶层 subagent({ tasks }) 审核放行之批次 toolCallId 表（供 subagent_launch 去重，实例内有界 FIFO）。
+  const auditedBatches = new AuditedBatchStore();
 
   // 内建传输（可选，_global.transport === "builtin" 时启用）：求值改走 pi 内建 classifier 平台
   // （ctx.modelRegistry.classify——key/baseUrl/HTTP 由 pi 运行时解析，扩展不自持凭据）。
@@ -220,21 +233,31 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  pi.on("tool_call", async (event, ctx) => {
-    if (event.toolName !== "subagent") return;
-    const input = event.input as Record<string, unknown>;
-    const agent = input.agent;
-    const task = input.task;
-    if (typeof agent !== "string" || typeof task !== "string") return;
+  type ItemEvalResult = {
+    mode: "block" | "warn";
+    violations: string[];
+    adjustedModel?: string;
+  };
+
+  /** 单条派单（单发 / 批派子项 / 工作流子代理共用）审核与可选思考深度调档。 */
+  async function evaluateDispatchItem(params: {
+    agent: string;
+    task: string;
+    cwd: string;
+    explicitModel: boolean;
+    allowDepth: boolean;
+    ctx: ExtensionContext;
+  }): Promise<ItemEvalResult | null> {
+    const { agent, task, cwd, explicitModel, allowDepth, ctx } = params;
     const hasComplianceRules = !!(config.agents[agent]?.rules.length || config.all?.rules.length);
     const depthConfig = config.global.thinkingDepth;
     let depthAnchor: ThinkingLevel | undefined;
     let contractModel: string | undefined;
-    // 显式 model 参数优先，当前版本不调整；预检失败仅跳过深度功能，合规审核照常。
-    if (isDepthAdjustmentEnabled(depthConfig, agent) && input.model === undefined) {
+    // 显式 model 参数优先，或工作流子代理不支持 model 改写时，跳过深度调整；预检失败仅跳过深度功能，合规审核照常。
+    if (allowDepth && isDepthAdjustmentEnabled(depthConfig, agent) && !explicitModel) {
       try {
         const preflight = await importPreflight();
-        const preflightInput: Record<string, unknown> = { agent, task, cwd: ctx.cwd };
+        const preflightInput: Record<string, unknown> = { agent, task, cwd };
         try {
           const availableModels = ctx.modelRegistry.getAvailable();
           if (availableModels) preflightInput.availableModels = availableModels;
@@ -259,58 +282,252 @@ export default function (pi: ExtensionAPI) {
         /* fail-open：预检不可用时只跳过深度调整 */
       }
     }
-    if (!hasComplianceRules && !depthAnchor) return;
-    try {
-      // 处置模式：组级显式 ＞ 全局 ＞ block（纯函数归并，加载侧已保证值合法）
-      const mode = resolveMode(agent, config);
-      const res = await checkDispatch(agent, task, {
-        askFn: buildBuiltinAsk(ctx),
-        ruleSets: config.agents,
-        allRules: config.all ?? undefined,
-        auditProbabilities: config.global.auditProbabilities,
-        trainingLog: config.global.trainingLog,
-        mode,
-        ...(depthAnchor ? { depthAnchor, depthThreshold: resolveDepthThreshold(depthConfig, agent) } : {}),
-      });
-      if (!res) return;
-      let adjustedModel: string | undefined;
-      if (res.violations.length === 0 && res.depthAdjust && res.depthAdjust !== 0 && depthAnchor && contractModel) {
-        try {
-          const level = applyDepthAdjustment(depthAnchor, res.depthAdjust);
-          if (level !== depthAnchor) {
-            adjustedModel = joinThinkingSuffix(contractModel, level);
-            if (res.line.depth) res.line.depth.applied = true;
-          }
-        } catch {
-          /* fail-open：模型改写失败不影响派单 */
+    if (!hasComplianceRules && !depthAnchor) return null;
+    // 处置模式：组级显式 ＞ 全局 ＞ block（纯函数归并，加载侧已保证值合法）
+    const mode = resolveMode(agent, config);
+    const res = await checkDispatch(agent, task, {
+      askFn: buildBuiltinAsk(ctx),
+      ruleSets: config.agents,
+      allRules: config.all ?? undefined,
+      auditProbabilities: config.global.auditProbabilities,
+      trainingLog: config.global.trainingLog,
+      mode,
+      ...(depthAnchor ? { depthAnchor, depthThreshold: resolveDepthThreshold(depthConfig, agent) } : {}),
+    });
+    if (!res) return null;
+    let adjustedModel: string | undefined;
+    if (allowDepth && res.violations.length === 0 && res.depthAdjust && res.depthAdjust !== 0 && depthAnchor && contractModel) {
+      try {
+        const level = applyDepthAdjustment(depthAnchor, res.depthAdjust);
+        if (level !== depthAnchor) {
+          adjustedModel = joinThinkingSuffix(contractModel, level);
+          if (res.line.depth) res.line.depth.applied = true;
         }
+      } catch {
+        /* fail-open：模型改写失败不影响派单 */
       }
+    }
+    // 审计落盘单独兜住：IO 失败不得吞掉真实 block 或连带打断同批其他子项。
+    try {
       appendFileSync(AUDIT_PATH, JSON.stringify(res.line) + "\n");
-      if (adjustedModel) input.model = adjustedModel;
-      if (res.violations.length > 0) {
-        // warn 观察模式：不拦、派单照常；违规提示暂存于 toolCallId，待 tool_result 追加（观察事后可循）。
-        if (mode === "warn") {
-          pendingWarnings.stash(event.toolCallId, formatWarnNotice(agent, res.violations));
-          return;
-        }
-        const reason = `派单审核未通过（agent=${agent}）：\n${res.violations
-          .map((m) => `- ${m}`)
-          .join("\n")}\n请修正任务描述后重派。`;
-        // 记录与取会话身份单独兜住：失败或身份缺失只不记录。
-        // 绝不可让异常落入外层 fail-open，否则真实 block 会被吞掉、子 agent 被放行。
-        try {
-          const sessionId = acceptSessionId(ctx.sessionManager.getSessionId());
-          const toolCallId = event.toolCallId;
-          if (sessionId !== null && typeof toolCallId === "string" && toolCallId !== "") {
-            blockedDispatches.record(sessionId, toolCallId, reason);
-          }
-        } catch {
-          /* 记录失败不影响下方真实 block */
-        }
-        return { block: true, reason };
+    } catch {
+      /* fail-open：审计写入失败不影响判定 */
+    }
+    return {
+      mode,
+      violations: res.violations,
+      ...(adjustedModel ? { adjustedModel } : {}),
+    };
+  }
+
+  /** 将真实 block 记录入 blockedDispatches（供 context 投影）；异常绝不外溢到外层 fail-open。 */
+  function recordBlockedDispatch(ctx: ExtensionContext, toolCallId: unknown, reason: string): void {
+    try {
+      const sessionId = acceptSessionId(ctx.sessionManager.getSessionId());
+      if (sessionId !== null && typeof toolCallId === "string" && toolCallId !== "") {
+        blockedDispatches.record(sessionId, toolCallId, reason);
       }
     } catch {
-      /* fail-open：任何异常放行（含暂存失败——观察模式绝不阻断派单） */
+      /* 记录失败不影响真实 block */
+    }
+  }
+
+  pi.on("tool_call", async (event, ctx) => {
+    if (event.toolName === "subagent") {
+      const input = event.input as Record<string, unknown>;
+      // 分支 1a：批派 subagent({ tasks: [...] })（混合携带 agent/task 者交由 pi-subagents 自行拒之）
+      if (
+        Array.isArray(input.tasks) &&
+        input.tasks.length > 0 &&
+        input.agent === undefined &&
+        input.task === undefined
+      ) {
+        try {
+          const baseCwd = typeof input.cwd === "string" && input.cwd !== "" ? input.cwd : ctx.cwd;
+          const topExplicitModel = input.model !== undefined;
+          const outcomes = await Promise.all(
+            input.tasks.map(async (rawItem, index): Promise<BatchItemOutcome<Record<string, unknown>>> => {
+              const fallbackItem = rawItem as Record<string, unknown>;
+              try {
+                if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+                  return { status: "pass", index, item: fallbackItem };
+                }
+                const item = rawItem as Record<string, unknown>;
+                const agent = item.agent;
+                const task = item.task;
+                if (typeof agent !== "string" || typeof task !== "string") {
+                  return { status: "pass", index, item };
+                }
+                const label = typeof item.label === "string" && item.label !== "" ? item.label : undefined;
+                const itemCwd = typeof item.cwd === "string" && item.cwd !== "" ? item.cwd : baseCwd;
+                const explicitModel = topExplicitModel || item.model !== undefined;
+                const evalRes = await evaluateDispatchItem({
+                  agent,
+                  task,
+                  cwd: itemCwd,
+                  explicitModel,
+                  allowDepth: true,
+                  ctx,
+                });
+                if (!evalRes || evalRes.violations.length === 0) {
+                  return {
+                    status: "pass",
+                    index,
+                    item,
+                    agent,
+                    ...(label ? { label } : {}),
+                    ...(evalRes?.adjustedModel ? { adjustedModel: evalRes.adjustedModel } : {}),
+                  };
+                }
+                if (evalRes.mode === "warn") {
+                  return {
+                    status: "warn",
+                    index,
+                    item,
+                    agent,
+                    ...(label ? { label } : {}),
+                    violations: evalRes.violations,
+                  };
+                }
+                return {
+                  status: "block",
+                  index,
+                  item,
+                  agent,
+                  ...(label ? { label } : {}),
+                  violations: evalRes.violations,
+                };
+              } catch {
+                // 单条异常仅该项 fail-open 放行，不影响同批其他项审核结果
+                return { status: "pass", index, item: fallbackItem };
+              }
+            }),
+          );
+          const disposition = settleBatchDispatch(outcomes);
+          if (disposition.kind === "block_all") {
+            recordBlockedDispatch(ctx, event.toolCallId, disposition.reason);
+            return { block: true, reason: disposition.reason };
+          }
+          input.tasks = disposition.tasks;
+          if (typeof event.toolCallId === "string" && event.toolCallId !== "") {
+            auditedBatches.mark(event.toolCallId);
+          }
+          if (disposition.notice) {
+            try {
+              pendingWarnings.stash(event.toolCallId, disposition.notice);
+            } catch {
+              /* fail-open：暂存失败绝不阻断放行 */
+            }
+          }
+          return undefined;
+        } catch {
+          /* fail-open：批派整体异常放行 */
+          return undefined;
+        }
+      }
+
+      // 分支 1b：单发 subagent({ agent, task })
+      const agent = input.agent;
+      const task = input.task;
+      if (typeof agent !== "string" || typeof task !== "string") return;
+      try {
+        const cwd = typeof input.cwd === "string" && input.cwd !== "" ? input.cwd : ctx.cwd;
+        const evalRes = await evaluateDispatchItem({
+          agent,
+          task,
+          cwd,
+          explicitModel: input.model !== undefined,
+          allowDepth: true,
+          ctx,
+        });
+        if (!evalRes) return;
+        if (evalRes.adjustedModel) input.model = evalRes.adjustedModel;
+        if (evalRes.violations.length > 0) {
+          // warn 观察模式：不拦、派单照常；违规提示暂存于 toolCallId，待 tool_result 追加（观察事后可循）。
+          if (evalRes.mode === "warn") {
+            pendingWarnings.stash(event.toolCallId, formatWarnNotice(agent, evalRes.violations));
+            return;
+          }
+          const reason = `派单审核未通过（agent=${agent}）：\n${evalRes.violations
+            .map((m) => `- ${m}`)
+            .join("\n")}\n请修正任务描述后重派。`;
+          recordBlockedDispatch(ctx, event.toolCallId, reason);
+          return { block: true, reason };
+        }
+      } catch {
+        /* fail-open：任何异常放行（含暂存失败——观察模式绝不阻断派单） */
+      }
+      return;
+    }
+
+    // 分支 2：工作流子代理 subagent_launch（覆盖 subagent_workflow 与 options.chain）
+    if (event.toolName === "subagent_launch") {
+      try {
+        const parentToolCallId = (event as { parentToolCallId?: unknown }).parentToolCallId;
+        if (auditedBatches.has(parentToolCallId)) return;
+        const input = event.input as Record<string, unknown>;
+        // 续跑/追问（resume）非新派单，跳过审核
+        if (typeof input.resume === "string" && input.resume !== "") return;
+        if (typeof input.agent !== "string" || typeof input.task !== "string") return;
+        const cwd = typeof input.cwd === "string" && input.cwd !== "" ? input.cwd : ctx.cwd;
+        // subagent_launch 的宿主 applyWorkflowChildApproval 仅回写 agent/task，忽略 model 改写
+        const evalRes = await evaluateDispatchItem({
+          agent: input.agent,
+          task: input.task,
+          cwd,
+          explicitModel: true,
+          allowDepth: false,
+          ctx,
+        });
+        if (!evalRes || evalRes.violations.length === 0) return;
+        const key = typeof input.key === "string" && input.key !== "" ? input.key : undefined;
+        const workflowRunId =
+          typeof input.workflowRunId === "string" && input.workflowRunId !== ""
+            ? input.workflowRunId
+            : undefined;
+        if (evalRes.mode === "warn") {
+          // 宿主对非错误 subagent_launch 丢弃 tool_result.content，改走即时 followUp 通知（对齐增量回报）
+          try {
+            pi.sendMessage(
+              {
+                customType: "jev-warn-notice",
+                content: [
+                  {
+                    type: "text",
+                    text: formatWorkflowWarnNotice({
+                      agent: input.agent,
+                      ...(key ? { key } : {}),
+                      ...(workflowRunId ? { workflowRunId } : {}),
+                      violations: evalRes.violations,
+                    }),
+                  },
+                ],
+                display: true,
+                details: {
+                  agent: input.agent,
+                  ...(key ? { childKey: key } : {}),
+                  ...(workflowRunId ? { workflowRunId } : {}),
+                },
+              },
+              { triggerTurn: true, deliverAs: "followUp" },
+            );
+          } catch {
+            /* fail-open：通知发送失败不影响工作流放行 */
+          }
+          return undefined;
+        }
+        return {
+          block: true,
+          reason: formatWorkflowBlockReason({
+            agent: input.agent,
+            ...(key ? { key } : {}),
+            violations: evalRes.violations,
+          }),
+        };
+      } catch {
+        /* fail-open：工作流审核任何异常放行 */
+        return undefined;
+      }
     }
   });
 
@@ -370,6 +587,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", () => {
     try {
       blockedDispatches.clear();
+      auditedBatches.clear();
     } catch {
       /* 清理失败不外抛 */
     }
@@ -377,6 +595,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     try {
       blockedDispatches.clear();
+      auditedBatches.clear();
     } catch {
       /* 清理失败不外抛 */
     }
